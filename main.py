@@ -1,5 +1,10 @@
 """
-Command-line interface for LinkedIn Job Scraper.
+Command-line interface for the LinkedIn Job Scraper.
+
+This module provides the terminal entrypoint for interacting with the scraper.
+It parses command-line arguments, orchestrates driver initialization, manages
+interactive user login sessions, builds target search URLs with advanced filters,
+and coordinates the scraper and storage engines.
 """
 
 import sys
@@ -18,7 +23,24 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
+    """
+    Parses and validates command-line arguments provided by the user.
+
+    Defines arguments across three logical groups:
+    * Operation Modes (e.g. interactive login vs. search execution)
+    * Search Query & Advanced Filters (keywords, location, workplace type, experience level, date posted, etc.)
+    * Crawler Controls (scrape limit, output CSV path, JSON export, delays, headless mode)
+
+    Args:
+        None
+
+    Returns:
+        argparse.Namespace: Populated namespace object containing all parsed command-line flags and parameters.
+
+    Raises:
+        SystemExit: Automatically raised by argparse if `--help` is requested or invalid arguments are supplied.
+    """
     parser = argparse.ArgumentParser(
         description="LinkedIn Job Scraper using Selenium & Google Chrome",
         formatter_class=argparse.RawTextHelpFormatter,
@@ -134,7 +156,30 @@ def parse_args():
     return parser.parse_args()
 
 
-def main():
+def main() -> None:
+    """
+    Main execution workflow for the CLI scraper application.
+
+    Orchestrates the following sequence:
+    1. Parses arguments via :func:`parse_args`.
+    2. Spawns a stealth-configured Google Chrome instance using :func:`driver_factory.create_driver`.
+    3. If `--login` flag is present, initiates the interactive login flow via :func:`driver_factory.prompt_login_session`.
+    4. If search parameters are supplied, constructs the target search URL using :func:`config.build_search_url` or direct URL.
+    5. Opens :class:`storage.JobStorage` context for real-time persisting of scraped data.
+    6. Instantiates :class:`scraper.LinkedInJobScraper` and runs the crawl up to the specified `--limit`.
+    7. Optionally exports a JSON copy of the results if `--export-json` is flagged.
+    8. Gracefully shuts down the Chrome driver instance.
+
+    Args:
+        None
+
+    Returns:
+        None
+
+    Raises:
+        KeyboardInterrupt: Intercepted gracefully if the user terminates execution early; all scraped jobs remain safely saved.
+        Exception: Logged with stack trace if an unexpected runtime failure occurs during scraping.
+    """
     args = parse_args()
 
     # Determine workplace type

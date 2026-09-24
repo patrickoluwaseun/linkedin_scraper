@@ -1,6 +1,8 @@
 """
-Unit tests for LinkedIn parser logic.
-Tests parsing of sample card HTML and sample detail HTML fixtures.
+Unit test suite for LinkedIn parser logic and search URL builder.
+
+Tests parsing of sample card HTML, authenticated unified job detail view markup,
+public topcard layout markup, and advanced search URL query string generation.
 """
 
 import unittest
@@ -52,7 +54,6 @@ SAMPLE_DETAIL_HTML = """
 </div>
 """
 
-
 SAMPLE_PUBLIC_DETAIL_HTML = """
 <div class="top-card-layout">
   <h1 class="top-card-layout__title">Python Developer</h1>
@@ -84,8 +85,23 @@ SAMPLE_PUBLIC_DETAIL_HTML = """
 
 
 class TestLinkedInParser(unittest.TestCase):
+    """
+    Test case suite for testing LinkedIn HTML parsing and URL construction logic.
+    """
 
-    def test_extract_job_id(self):
+    def test_extract_job_id(self) -> None:
+        """
+        Tests extraction of numeric job IDs from URNs, direct URLs, and query parameters.
+
+        Args:
+            None
+
+        Returns:
+            None
+
+        Raises:
+            AssertionError: If extracted job ID does not match expected numeric string.
+        """
         self.assertEqual(
             parser.extract_job_id("urn:li:jobPosting:3847291048"),
             "3847291048",
@@ -99,7 +115,19 @@ class TestLinkedInParser(unittest.TestCase):
             "3847291048",
         )
 
-    def test_parse_job_card(self):
+    def test_parse_job_card(self) -> None:
+        """
+        Tests parsing of a search results listing job card snippet into dictionary fields.
+
+        Args:
+            None
+
+        Returns:
+            None
+
+        Raises:
+            AssertionError: If parsed card fields do not match expected values.
+        """
         soup = BeautifulSoup(SAMPLE_CARD_HTML, "html.parser")
         card_data = parser.parse_job_card_soup(soup)
 
@@ -110,7 +138,19 @@ class TestLinkedInParser(unittest.TestCase):
         self.assertEqual(card_data["location"], "San Francisco, CA (Remote)")
         self.assertEqual(card_data["job_url"], "https://www.linkedin.com/jobs/view/senior-python-engineer-3847291048")
 
-    def test_parse_job_details(self):
+    def test_parse_job_details(self) -> None:
+        """
+        Tests parsing of an authenticated unified job detail view snippet into structured fields.
+
+        Args:
+            None
+
+        Returns:
+            None
+
+        Raises:
+            AssertionError: If parsed detail fields do not match expected values.
+        """
         soup = BeautifulSoup(SAMPLE_DETAIL_HTML, "html.parser")
         details = parser.parse_job_details_soup(soup)
 
@@ -126,7 +166,19 @@ class TestLinkedInParser(unittest.TestCase):
         self.assertIn("Senior Python Engineer to build scalable microservices", details["description"])
         self.assertIn("5+ years of Python experience", details["description"])
 
-    def test_parse_public_job_details(self):
+    def test_parse_public_job_details(self) -> None:
+        """
+        Tests parsing of a public guest job detail layout snippet into structured fields.
+
+        Args:
+            None
+
+        Returns:
+            None
+
+        Raises:
+            AssertionError: If public detail layout fields are not extracted correctly.
+        """
         soup = BeautifulSoup(SAMPLE_PUBLIC_DETAIL_HTML, "html.parser")
         details = parser.parse_job_details_soup(soup)
 
@@ -140,7 +192,19 @@ class TestLinkedInParser(unittest.TestCase):
         self.assertEqual(details["employment_type"], "Full-time")
         self.assertIn("Join our London team developing high performance backend services", details["description"])
 
-    def test_build_search_url(self):
+    def test_build_search_url(self) -> None:
+        """
+        Tests construction of a search URL with keywords, location, and multiple advanced filters.
+
+        Args:
+            None
+
+        Returns:
+            None
+
+        Raises:
+            AssertionError: If the assembled URL is missing expected query parameters.
+        """
         url = config.build_search_url(
             keywords="Python Developer",
             location="Remote",
