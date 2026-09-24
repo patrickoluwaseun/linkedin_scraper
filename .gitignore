@@ -5,3 +5,4 @@ chrome_profile/
 *.json
 .venv/
 .pytest_cache/
+.idea/
