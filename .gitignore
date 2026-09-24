@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+chrome_profile/
+*.csv
+*.json
+.venv/
+.pytest_cache/
