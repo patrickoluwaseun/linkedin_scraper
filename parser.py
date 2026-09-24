@@ -1,22 +1,64 @@
 """
-Parser module for extracting job data from LinkedIn DOM and HTML.
-Supports both live Selenium WebElements and BeautifulSoup HTML parsing.
+Parser module for extracting structured job data from LinkedIn DOM and raw HTML.
+
+This module provides a hierarchy of pure parsing functions that operate on either:
+
+* **Live Selenium WebElements** – the browser's current rendered DOM is read
+  via ``element.get_attribute("outerHTML")`` and then handed off to
+  BeautifulSoup for structured extraction.
+* **Static BeautifulSoup objects** – useful for offline unit-testing or when
+  the full page source has already been captured.
+
+The parsing strategy is *resilient*: every field lookup tries multiple CSS
+selectors in priority order so that minor LinkedIn DOM updates are handled
+gracefully with no code changes required.
+
+Extracted fields are returned as plain Python ``dict`` objects so they remain
+fully serialisable by the storage layer.
 """
 
 import re
 import logging
 from typing import Dict, Any, Optional
+
 from bs4 import BeautifulSoup
 from selenium.webdriver.remote.webelement import WebElement
-from selenium.webdriver.common.by import By
 
 from config import SELECTORS
 
 logger = logging.getLogger(__name__)
 
 
+# ---------------------------------------------------------------------------
+# Text Cleaning Utilities
+# ---------------------------------------------------------------------------
+
 def clean_text(text: Optional[str]) -> str:
-    """Cleans up raw text: removes excessive whitespace, non-breaking spaces, and empty lines."""
+    """
+    Normalises multi-line raw text scraped from HTML elements.
+
+    Performs the following transformations in order:
+
+    1. Returns an empty string immediately if ``text`` is ``None`` or falsy.
+    2. Replaces non-breaking space characters (``\\xa0``) with a regular space.
+    3. Strips leading and trailing whitespace from every line.
+    4. Removes blank lines, collapsing the content into a compact multi-line
+       string.
+
+    This function is intended for long-form fields such as job descriptions
+    where preserving paragraph breaks (newlines) is desirable.
+
+    Args:
+        text (Optional[str]): Raw text content extracted from an HTML element,
+            or ``None``.
+
+    Returns:
+        str: A cleaned, compact multi-line string.  Returns ``""`` when
+        ``text`` is ``None`` or empty.
+
+    Raises:
+        None
+    """
     if not text:
         return ""
     text = text.replace("\xa0", " ")
@@ -25,30 +67,78 @@ def clean_text(text: Optional[str]) -> str:
 
 
 def clean_inline_text(text: Optional[str]) -> str:
-    """Cleans up single-line strings by collapsing multiple spaces."""
+    """
+    Normalises a single-line string extracted from an HTML element.
+
+    Performs the following transformations:
+
+    1. Returns an empty string immediately if ``text`` is ``None`` or falsy.
+    2. Replaces non-breaking space characters (``\\xa0``) with a regular space.
+    3. Strips leading and trailing whitespace.
+    4. Collapses consecutive whitespace characters (tabs, multiple spaces) into
+       a single space using a regular expression.
+
+    This function is intended for compact fields such as job titles, company
+    names, and location strings where internal newlines should not be preserved.
+
+    Args:
+        text (Optional[str]): Raw text content from a single-line HTML element,
+            or ``None``.
+
+    Returns:
+        str: A clean, single-line string with normalised whitespace.  Returns
+        ``""`` when ``text`` is ``None`` or empty.
+
+    Raises:
+        None
+    """
     if not text:
         return ""
     text = text.replace("\xa0", " ").strip()
     return re.sub(r"\s+", " ", text)
 
 
+# ---------------------------------------------------------------------------
+# Job ID Extraction
+# ---------------------------------------------------------------------------
+
 def extract_job_id(element_or_url: str) -> str:
     """
-    Extracts a numeric or URN job ID from a string, URN, or URL.
-    Examples:
-      - 'urn:li:jobPosting:3847291048' -> '3847291048'
-      - 'https://www.linkedin.com/jobs/view/3847291048/' -> '3847291048'
-      - 'currentJobId=3847291048' -> '3847291048'
+    Extracts a numeric LinkedIn job ID from a URN, URL, or query string.
+
+    The function tries several pattern-matching strategies in order of
+    specificity:
+
+    1. **Query parameter** – ``currentJobId=<digits>`` (used in search URLs).
+    2. **URL path segment** – ``/view/<optional-slug>-<digits>`` (canonical
+       job-view URLs).
+    3. **URN format** – ``urn:li:jobPosting:<digits>``.
+    4. **Fallback** – any standalone sequence of 8–12 digits in the string.
+
+    Args:
+        element_or_url (str): A string that may contain a LinkedIn job ID in
+            any of the formats described above.  Typical inputs include:
+
+            * ``"urn:li:jobPosting:3847291048"``
+            * ``"https://www.linkedin.com/jobs/view/senior-python-3847291048"``
+            * ``"https://www.linkedin.com/jobs/search/?currentJobId=3847291048"``
+
+    Returns:
+        str: The extracted numeric job ID as a string (e.g. ``"3847291048"``).
+        Returns an empty string ``""`` when no valid ID pattern is found or
+        when ``element_or_url`` is falsy.
+
+    Raises:
+        None
     """
     if not element_or_url:
         return ""
 
-    # Check for direct numeric ID in URL or query param
     match = re.search(r"currentJobId=(\d+)", element_or_url)
     if match:
         return match.group(1)
 
-    match = re.search(r"/view/(?:[a-zA-Z0-9\-_]+-)?(\d+)", element_or_url)
+    match = re.search(r"/view/(?:[a-zA-Z0-9\-_]+?-)?(\d+)", element_or_url)
     if match:
         return match.group(1)
 
@@ -56,7 +146,6 @@ def extract_job_id(element_or_url: str) -> str:
     if match:
         return match.group(1)
 
-    # Any 8-12 digit sequence
     match = re.search(r"\b(\d{8,12})\b", element_or_url)
     if match:
         return match.group(1)
@@ -64,11 +153,45 @@ def extract_job_id(element_or_url: str) -> str:
     return ""
 
 
+# ---------------------------------------------------------------------------
+# Job Card Parser
+# ---------------------------------------------------------------------------
+
 def parse_job_card_soup(card_soup: BeautifulSoup) -> Dict[str, Any]:
     """
-    Parses a job card from a BeautifulSoup element.
+    Extracts list-level job data from a BeautifulSoup element representing a
+    single job card in the LinkedIn search results list.
+
+    Job cards contain a limited set of fields.  Full details (description,
+    criteria, etc.) are only available after clicking through to the detail
+    pane and are captured separately by :func:`parse_job_details_soup`.
+
+    Selector fallback chains are used for every field so that minor LinkedIn
+    DOM changes do not break extraction.
+
+    Args:
+        card_soup (BeautifulSoup): A BeautifulSoup object (or ``Tag``) wrapping
+            the outer HTML of a single job card ``<li>`` or ``<div>`` element.
+
+    Returns:
+        Dict[str, Any]: A dictionary with the following keys:
+
+        * ``"job_id"`` (str): Numeric LinkedIn job ID, or ``""`` if not found.
+        * ``"title"`` (str): Job title text, or ``""`` if not found.
+        * ``"company"`` (str): Company name, or ``""`` if not found.
+        * ``"company_url"`` (str): Absolute URL to the company's LinkedIn page,
+          or ``""`` if not found.
+        * ``"location"`` (str): Job location string, or ``""`` if not found.
+        * ``"date_posted"`` (str): Relative posting time (e.g. ``"2 days ago"``),
+          or ``""`` if not found.
+        * ``"job_url"`` (str): Direct link to the job posting (query-string
+          stripped), or ``""`` if not found.
+
+    Raises:
+        None: All parsing errors are handled gracefully; missing data is
+        represented as empty strings.
     """
-    data = {
+    data: Dict[str, Any] = {
         "job_id": "",
         "title": "",
         "company": "",
@@ -78,11 +201,14 @@ def parse_job_card_soup(card_soup: BeautifulSoup) -> Dict[str, Any]:
         "job_url": "",
     }
 
-    # Extract Job ID
-    data_urn = card_soup.get("data-entity-urn", "") or card_soup.get("data-occludable-job-id", "")
+    # --- Job ID ---
+    data_urn = (
+        card_soup.get("data-entity-urn", "")
+        or card_soup.get("data-occludable-job-id", "")
+    )
     data["job_id"] = extract_job_id(str(data_urn))
 
-    # Title & Link
+    # --- Title & Job URL ---
     link_el = (
         card_soup.select_one("a.job-card-list__title--link")
         or card_soup.select_one("a.job-card-container__link")
@@ -90,8 +216,7 @@ def parse_job_card_soup(card_soup: BeautifulSoup) -> Dict[str, Any]:
         or card_soup.select_one("a[href*='/jobs/view/']")
     )
     if link_el:
-        title_text = link_el.get_text()
-        data["title"] = clean_inline_text(title_text)
+        data["title"] = clean_inline_text(link_el.get_text())
         href = link_el.get("href", "")
         if href:
             if not href.startswith("http"):
@@ -100,12 +225,17 @@ def parse_job_card_soup(card_soup: BeautifulSoup) -> Dict[str, Any]:
             if not data["job_id"]:
                 data["job_id"] = extract_job_id(href)
 
+    # Fallback title lookup when the link element had no text
     if not data["title"]:
-        title_el = card_soup.select_one(".job-card-list__title") or card_soup.select_one("h3.base-search-card__title") or card_soup.select_one("h3")
+        title_el = (
+            card_soup.select_one(".job-card-list__title")
+            or card_soup.select_one("h3.base-search-card__title")
+            or card_soup.select_one("h3")
+        )
         if title_el:
             data["title"] = clean_inline_text(title_el.get_text())
 
-    # Company
+    # --- Company & Company URL ---
     company_el = (
         card_soup.select_one(".job-card-container__primary-description")
         or card_soup.select_one(".job-card-container__company-name")
@@ -122,7 +252,7 @@ def parse_job_card_soup(card_soup: BeautifulSoup) -> Dict[str, Any]:
             if comp_link and comp_link.get("href"):
                 data["company_url"] = comp_link.get("href").split("?")[0]
 
-    # Location (prefer direct location span)
+    # --- Location ---
     loc_el = (
         card_soup.select_one(".job-search-card__location")
         or card_soup.select_one(".job-card-container__metadata-item")
@@ -131,17 +261,64 @@ def parse_job_card_soup(card_soup: BeautifulSoup) -> Dict[str, Any]:
     if loc_el:
         data["location"] = clean_inline_text(loc_el.get_text())
 
-    # Date posted
-    time_el = card_soup.select_one("time.job-search-card__listdate") or card_soup.find("time")
+    # --- Date Posted ---
+    time_el = (
+        card_soup.select_one("time.job-search-card__listdate")
+        or card_soup.find("time")
+    )
     if time_el:
         data["date_posted"] = clean_inline_text(time_el.get_text())
 
     return data
 
 
+# ---------------------------------------------------------------------------
+# Job Detail Pane Parser
+# ---------------------------------------------------------------------------
+
 def parse_job_details_soup(soup: BeautifulSoup) -> Dict[str, Any]:
     """
-    Parses full job details from the job detail pane HTML using BeautifulSoup.
+    Extracts the full set of job details from a BeautifulSoup object that
+    represents the job detail pane or a standalone job-view page.
+
+    This function handles both the **authenticated unified-top-card** layout
+    (visible when logged into LinkedIn) and the **public guest topcard** layout
+    (visible without authentication), applying layout-specific selectors in
+    the correct priority order.
+
+    Args:
+        soup (BeautifulSoup): A BeautifulSoup object wrapping the HTML of the
+            detail pane container or the full page source.  Ideally narrowed to
+            the detail pane container to improve accuracy, but the full page
+            source is also acceptable.
+
+    Returns:
+        Dict[str, Any]: A dictionary with the following keys:
+
+        * ``"title"`` (str): Job title.
+        * ``"company"`` (str): Hiring company name.
+        * ``"company_url"`` (str): LinkedIn company page URL.
+        * ``"location"`` (str): City, region, or country.
+        * ``"date_posted"`` (str): Relative posting timestamp
+          (e.g. ``"3 days ago"``).
+        * ``"workplace_type"`` (str): ``"Remote"``, ``"Hybrid"``, or
+          ``"On-site"``.
+        * ``"employment_type"`` (str): e.g. ``"Full-time"``, ``"Contract"``.
+        * ``"seniority_level"`` (str): e.g. ``"Mid-Senior level"``.
+        * ``"job_function"`` (str): Functional area tag
+          (e.g. ``"Information Technology"``).
+        * ``"industries"`` (str): Industry tag (e.g. ``"Software Development"``).
+        * ``"applicants_count"`` (str): Applicant count string
+          (e.g. ``"Over 100 applicants"``).
+        * ``"easy_apply"`` (str): ``"Yes"`` or ``"No"``.
+        * ``"description"`` (str): Full cleaned plain-text job description.
+
+        Fields that cannot be extracted are returned as ``""`` (or ``"No"``
+        for ``easy_apply``).
+
+    Raises:
+        None: All parsing errors are handled gracefully; missing fields are
+        represented as empty strings.
     """
     details: Dict[str, Any] = {
         "title": "",
@@ -159,7 +336,7 @@ def parse_job_details_soup(soup: BeautifulSoup) -> Dict[str, Any]:
         "description": "",
     }
 
-    # Title
+    # --- Title ---
     title_el = (
         soup.select_one("h1.job-details-jobs-unified-top-card__job-title")
         or soup.select_one(".jobs-unified-top-card__job-title")
@@ -172,7 +349,7 @@ def parse_job_details_soup(soup: BeautifulSoup) -> Dict[str, Any]:
     if title_el:
         details["title"] = clean_inline_text(title_el.get_text())
 
-    # Company & Company URL
+    # --- Company & Company URL ---
     comp_el = (
         soup.select_one(".job-details-jobs-unified-top-card__company-name a")
         or soup.select_one(".jobs-unified-top-card__company-name a")
@@ -185,8 +362,8 @@ def parse_job_details_soup(soup: BeautifulSoup) -> Dict[str, Any]:
         if comp_el.name == "a" and comp_el.get("href"):
             details["company_url"] = comp_el["href"].split("?")[0]
 
-    # Primary Top Card Info (Location, Date, Applicants, Workplace Type)
-    # Check public layout topcard flavors
+    # --- Public layout: topcard bullet spans ---
+    # Each bullet span may contain location, date, applicants, or workplace type
     flavor_bullets = soup.select(".topcard__flavor--bullet")
     for fb in flavor_bullets:
         fb_text = clean_inline_text(fb.get_text())
@@ -202,48 +379,64 @@ def parse_job_details_soup(soup: BeautifulSoup) -> Dict[str, Any]:
         elif not details["location"] and fb_text != details["company"]:
             details["location"] = fb_text
 
-    # Check posted time ago text
-    time_ago_el = soup.select_one(".posted-time-ago__text") or soup.select_one("span.posted-time-ago__text")
+    # --- Public layout: explicit time-ago and applicants spans ---
+    time_ago_el = (
+        soup.select_one(".posted-time-ago__text")
+        or soup.select_one("span.posted-time-ago__text")
+    )
     if time_ago_el:
         details["date_posted"] = clean_inline_text(time_ago_el.get_text())
 
-    # Check applicants caption
     num_app_el = soup.select_one(".num-applicants__caption")
     if num_app_el:
         details["applicants_count"] = clean_inline_text(num_app_el.get_text())
 
-    # Authenticated / Unified layout container
+    # --- Authenticated layout: unified primary-description container ---
     primary_info_container = (
-        soup.select_one(".job-details-jobs-unified-top-card__primary-description-container")
+        soup.select_one(
+            ".job-details-jobs-unified-top-card__primary-description-container"
+        )
         or soup.select_one(".jobs-unified-top-card__primary-description")
     )
     if primary_info_container:
         container_text = primary_info_container.get_text(separator=" · ")
-        parts = [clean_inline_text(p) for p in container_text.split("·") if clean_inline_text(p)]
+        parts = [
+            clean_inline_text(p)
+            for p in container_text.split("·")
+            if clean_inline_text(p)
+        ]
         for part in parts:
             part_lower = part.lower()
-            if any(term in part_lower for term in ["ago", "reposted", "posted"]) and not details["date_posted"]:
+            if (
+                any(term in part_lower for term in ["ago", "reposted", "posted"])
+                and not details["date_posted"]
+            ):
                 details["date_posted"] = part
             elif "applicant" in part_lower and not details["applicants_count"]:
                 details["applicants_count"] = part
-            elif any(w in part_lower for w in ["remote", "on-site", "hybrid"]) and not details["workplace_type"]:
+            elif (
+                any(w in part_lower for w in ["remote", "on-site", "hybrid"])
+                and not details["workplace_type"]
+            ):
                 details["workplace_type"] = part
             elif not details["location"] and part != details["company"]:
                 details["location"] = part
 
-    # Check for direct workplace type badge if not yet found
+    # Fallback: explicit workplace-type badge
     if not details["workplace_type"]:
-        workplace_el = soup.select_one(".job-details-jobs-unified-top-card__workplace-type")
+        workplace_el = soup.select_one(
+            ".job-details-jobs-unified-top-card__workplace-type"
+        )
         if workplace_el:
             details["workplace_type"] = clean_inline_text(workplace_el.get_text())
 
-    # Fallback for location if still missing
+    # Fallback: single location bullet
     if not details["location"]:
         loc_el = soup.select_one(".job-details-jobs-unified-top-card__bullet")
         if loc_el and clean_inline_text(loc_el.get_text()) != details["company"]:
             details["location"] = clean_inline_text(loc_el.get_text())
 
-    # Easy Apply Indicator
+    # --- Easy Apply detection ---
     easy_apply_btn = (
         soup.select_one("button.jobs-apply-button")
         or soup.select_one("button[aria-label*='Easy Apply']")
@@ -252,35 +445,34 @@ def parse_job_details_soup(soup: BeautifulSoup) -> Dict[str, Any]:
     if easy_apply_btn and "easy apply" in easy_apply_btn.get_text().lower():
         details["easy_apply"] = "Yes"
 
-    # Criteria items (Seniority, Employment Type, Job Function, Industries)
-    # Typically in .job-details-jobs-unified-top-card__job-insight or .description__job-criteria-item
-    insight_items = soup.select(".job-details-jobs-unified-top-card__job-insight") or soup.select(
-        ".jobs-unified-top-card__job-insight"
-    ) or soup.select(".description__job-criteria-item")
-
+    # --- Job insight tags (authenticated layout) ---
+    insight_items = (
+        soup.select(".job-details-jobs-unified-top-card__job-insight")
+        or soup.select(".jobs-unified-top-card__job-insight")
+        or soup.select(".description__job-criteria-item")
+    )
     for item in insight_items:
         text = clean_inline_text(item.get_text())
         text_lower = text.lower()
 
-        # Employment type
         for emp_type in ["full-time", "part-time", "contract", "temporary", "internship"]:
             if emp_type in text_lower:
                 details["employment_type"] = emp_type.capitalize()
                 break
 
-        # Seniority level
-        for sen in ["entry level", "mid-senior level", "associate", "director", "executive", "internship"]:
+        for sen in [
+            "entry level", "mid-senior level", "associate",
+            "director", "executive", "internship",
+        ]:
             if sen in text_lower:
                 details["seniority_level"] = sen.title()
                 break
 
-        # Workplace type
         for wt in ["remote", "hybrid", "on-site"]:
             if wt in text_lower and not details["workplace_type"]:
                 details["workplace_type"] = wt.capitalize()
 
-    # Criteria list from public job layout:
-    # <li class="description__job-criteria-item"><h3 class="description__job-criteria-subheader">Seniority level</h3><span class="description__job-criteria-text">Mid-Senior level</span></li>
+    # --- Structured criteria list (public layout) ---
     criteria_items = soup.select(".description__job-criteria-item")
     for item in criteria_items:
         header = item.select_one(".description__job-criteria-subheader")
@@ -297,7 +489,7 @@ def parse_job_details_soup(soup: BeautifulSoup) -> Dict[str, Any]:
             elif "industr" in h_text:
                 details["industries"] = v_text
 
-    # Description
+    # --- Full job description ---
     desc_el = (
         soup.select_one("#job-details")
         or soup.select_one(".jobs-description__content")
@@ -311,9 +503,35 @@ def parse_job_details_soup(soup: BeautifulSoup) -> Dict[str, Any]:
     return details
 
 
+# ---------------------------------------------------------------------------
+# Selenium-backed entry points
+# ---------------------------------------------------------------------------
+
 def parse_job_element(driver, card_element: WebElement) -> Dict[str, Any]:
     """
-    Extracts high-level information from a live Selenium job card WebElement.
+    Extracts list-level job data from a live Selenium ``WebElement`` representing
+    a single job card.
+
+    The element's outer HTML is retrieved from the browser, parsed with
+    BeautifulSoup, and passed to :func:`parse_job_card_soup`.
+
+    Args:
+        driver: An active Selenium ``WebDriver`` instance.  Currently unused
+            directly but retained for interface consistency and future use
+            (e.g. executing JavaScript on the element).
+        card_element (WebElement): A Selenium ``WebElement`` corresponding to a
+            single job card ``<li>`` or ``<div>`` in the search results list.
+
+    Returns:
+        Dict[str, Any]: A dictionary with the same structure as the return value
+        of :func:`parse_job_card_soup`.  Fields that cannot be extracted are
+        returned as empty strings.
+
+    Raises:
+        selenium.common.exceptions.StaleElementReferenceException: If the element
+            has become detached from the DOM before ``outerHTML`` can be read.
+            The caller (``LinkedInJobScraper.scrape``) is responsible for
+            handling this exception.
     """
     html = card_element.get_attribute("outerHTML")
     soup = BeautifulSoup(html, "html.parser")
@@ -322,12 +540,31 @@ def parse_job_element(driver, card_element: WebElement) -> Dict[str, Any]:
 
 def parse_detail_pane(driver) -> Dict[str, Any]:
     """
-    Extracts full job details from the currently rendered detail pane in Selenium driver.
+    Extracts full job details from the currently rendered detail pane by
+    reading the live page source via the Selenium driver.
+
+    The function reads the full ``driver.page_source``, then attempts to narrow
+    the search scope to the detail pane container using the selector chain
+    defined in ``SELECTORS["detail_container"]``.  If no container is found the
+    entire page soup is used as a fallback.
+
+    Args:
+        driver: An active Selenium ``WebDriver`` instance whose current page
+            contains a rendered LinkedIn job detail pane.
+
+    Returns:
+        Dict[str, Any]: A dictionary with the same structure as the return value
+        of :func:`parse_job_details_soup`.  Fields that cannot be extracted are
+        returned as empty strings (or ``"No"`` for ``easy_apply``).
+
+    Raises:
+        None: HTML parsing errors from BeautifulSoup are handled gracefully;
+        missing fields are represented as empty strings.
     """
     html = driver.page_source
     soup = BeautifulSoup(html, "html.parser")
 
-    # Locate detail pane container if present to narrow search scope
+    # Narrow scope to the detail pane container when possible
     container = None
     for selector in SELECTORS["detail_container"]:
         c = soup.select_one(selector)
