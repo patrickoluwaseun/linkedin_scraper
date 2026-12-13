@@ -27,6 +27,20 @@ SAMPLE_CARD_HTML = """
 </li>
 """
 
+CURRENT_CARD_HTML = """
+<main id="SearchResultsMainContent">
+  <div role="button" componentkey="job-card-component-ref-4493635593">
+    <p><span aria-hidden="true">Python Engineer (AI/ML) Level I-II</span></p>
+    <p>Cavista Technologies</p><p>Nigeria</p>
+  </div>
+  <div>More results</div>
+  <div role="button" componentkey="job-card-component-ref-4432954293">
+    <p><span aria-hidden="true">Remote Junior Backend Developer</span></p>
+    <p>Bankable Wisdom</p><p>Nigeria</p>
+  </div>
+</main>
+"""
+
 SAMPLE_DETAIL_HTML = """
 <div class="jobs-search__job-details--container">
   <div class="jobs-unified-top-card">
@@ -137,6 +151,40 @@ class TestLinkedInParser(unittest.TestCase):
         self.assertEqual(card_data["company_url"], "https://www.linkedin.com/company/acme-corp/")
         self.assertEqual(card_data["location"], "San Francisco, CA (Remote)")
         self.assertEqual(card_data["job_url"], "https://www.linkedin.com/jobs/view/senior-python-engineer-3847291048")
+
+    def test_parse_current_layout_job_card(self) -> None:
+        """Parses the ID and ordered text fields from a current search card."""
+        soup = BeautifulSoup(CURRENT_CARD_HTML, "html.parser")
+        card = soup.select_one("[componentkey='job-card-component-ref-4493635593']")
+        card_data = parser.parse_job_card_soup(card)
+
+        self.assertEqual(card_data["job_id"], "4493635593")
+        self.assertEqual(card_data["title"], "Python Engineer (AI/ML) Level I-II")
+        self.assertEqual(card_data["company"], "Cavista Technologies")
+        self.assertEqual(card_data["location"], "Nigeria")
+        self.assertEqual(
+            card_data["job_url"],
+            "https://www.linkedin.com/jobs/view/4493635593/",
+        )
+
+    def test_parse_empty_detail_pane(self) -> None:
+        """Returns empty optional fields when no detail markup is present.
+
+        Args:
+            None
+
+        Returns:
+            None
+
+        Raises:
+            AssertionError: If empty markup produces fabricated detail values.
+        """
+        details = parser.parse_job_details_soup(BeautifulSoup("", "html.parser"))
+
+        self.assertEqual(details["title"], "")
+        self.assertEqual(details["description"], "")
+        self.assertEqual(details["employment_type"], "")
+        self.assertEqual(details["easy_apply"], "No")
 
     def test_parse_job_details(self) -> None:
         """

@@ -202,11 +202,14 @@ def parse_job_card_soup(card_soup: BeautifulSoup) -> Dict[str, Any]:
     }
 
     # --- Job ID ---
+    component_key = str(card_soup.get("componentkey", ""))
     data_urn = (
         card_soup.get("data-entity-urn", "")
         or card_soup.get("data-occludable-job-id", "")
     )
     data["job_id"] = extract_job_id(str(data_urn))
+    if not data["job_id"] and component_key.startswith("job-card-component-ref-"):
+        data["job_id"] = extract_job_id(component_key)
 
     # --- Title & Job URL ---
     link_el = (
@@ -234,6 +237,23 @@ def parse_job_card_soup(card_soup: BeautifulSoup) -> Dict[str, Any]:
         )
         if title_el:
             data["title"] = clean_inline_text(title_el.get_text())
+
+    # Current search cards expose fields as ordered text blocks without stable
+    # semantic classes. The first block is the title, followed by company and location.
+    if not data["title"] or not data["company"] or not data["location"]:
+        paragraphs = card_soup.find_all("p")
+        values = []
+        for paragraph in paragraphs:
+            hidden_title = paragraph.select_one("span[aria-hidden='true']")
+            value = clean_inline_text(
+                hidden_title.get_text() if hidden_title else paragraph.get_text()
+            )
+            if value and value not in values:
+                values.append(value)
+        if values:
+            data["title"] = data["title"] or values[0]
+            data["company"] = data["company"] or (values[1] if len(values) > 1 else "")
+            data["location"] = data["location"] or (values[2] if len(values) > 2 else "")
 
     # --- Company & Company URL ---
     company_el = (
@@ -268,6 +288,14 @@ def parse_job_card_soup(card_soup: BeautifulSoup) -> Dict[str, Any]:
     )
     if time_el:
         data["date_posted"] = clean_inline_text(time_el.get_text())
+
+    # The current React search cards expose their ID in ``componentkey`` but
+    # may not include a job link. Build the canonical URL from that ID so the
+    # card still has a stable public link.
+    if not data["job_url"] and data["job_id"]:
+        data["job_url"] = (
+            f"https://www.linkedin.com/jobs/view/{data['job_id']}/"
+        )
 
     return data
 

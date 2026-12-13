@@ -117,10 +117,9 @@ def create_driver(
     """
     Initialises and returns a stealth-configured Chrome ``WebDriver`` instance.
 
-    The driver is created using Selenium's built-in Selenium Manager (4.6+)
-    which automatically downloads a matching ChromeDriver binary for the
-    installed Google Chrome version.  If Selenium Manager is unavailable or
-    fails, ``webdriver-manager`` is used as a fallback.
+    ``webdriver-manager`` downloads a ChromeDriver compatible with the installed
+    Google Chrome version and supplies it to Selenium. Selenium Manager is used
+    as a fallback if ``webdriver-manager`` fails.
 
     After the driver is started, a CDP script is injected via
     ``Page.addScriptToEvaluateOnNewDocument`` that overrides
@@ -147,13 +146,13 @@ def create_driver(
     options = get_chrome_options(profile_dir=profile_dir, headless=headless)
 
     try:
-        # Selenium 4.6+ auto-manages chromedriver via Selenium Manager
-        driver = webdriver.Chrome(options=options)
-    except Exception as e:
-        logger.warning(f"Selenium Manager failed: {e}. Trying ChromeDriverManager...")
         from webdriver_manager.chrome import ChromeDriverManager
+
         service = Service(ChromeDriverManager().install())
         driver = webdriver.Chrome(service=service, options=options)
+    except Exception as e:
+        logger.warning(f"webdriver-manager failed: {e}. Trying Selenium Manager...")
+        driver = webdriver.Chrome(options=options)
 
     # Inject CDP script to mask navigator.webdriver on every page
     try:

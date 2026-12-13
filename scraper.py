@@ -27,9 +27,11 @@ from typing import Dict, Any, List
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.remote.webelement import WebElement
+from selenium.webdriver.support.ui import WebDriverWait
 from selenium.common.exceptions import (
     StaleElementReferenceException,
     ElementClickInterceptedException,
+    TimeoutException,
 )
 
 from config import SELECTORS
@@ -311,7 +313,75 @@ class LinkedInJobScraper:
         except Exception:
             pass
 
-    def scrape_current_job_details(self, card_data: Dict[str, Any]) -> Dict[str, Any]:
+    def _wait_for_matching_detail(self, card_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Waits until the detail pane belongs to the selected job card.
+
+        Args:
+            card_data (Dict[str, Any]): Card fields used to identify the
+                selected job by title.
+
+        Returns:
+            Dict[str, Any]: Parsed detail fields for the selected job, or an
+                empty dictionary if the pane did not update in time.
+
+        Raises:
+            None: A timeout is logged and represented as an empty dictionary.
+        """
+        card_title = str(card_data.get("title", "")).strip().lower()
+        # Some current search cards append the company name to the title.
+        expected_title = card_title.split(" @ ", maxsplit=1)[0].strip()
+        expected_company = str(card_data.get("company", "")).strip().lower()
+
+        def detail_matches_card(_driver: webdriver.Chrome) -> Any:
+            """Returns parsed details only after the selected title is visible.
+
+            Args:
+                _driver (webdriver.Chrome): Active browser driver.
+
+            Returns:
+                Dict[str, Any] | bool: Parsed detail fields on a title match;
+                    otherwise ``False`` so WebDriverWait keeps polling.
+
+            Raises:
+                None: Parsing failures are treated as a not-yet-loaded pane.
+            """
+            try:
+                details = parser.parse_detail_pane(_driver)
+            except Exception:
+                return False
+
+            detail_title = str(details.get("title", "")).strip().lower()
+            detail_company = str(details.get("company", "")).strip().lower()
+            title_matches = bool(
+                detail_title
+                and expected_title
+                and detail_title == expected_title
+            )
+            company_matches = bool(
+                not expected_company
+                or not detail_company
+                or detail_company == expected_company
+            )
+            if title_matches and company_matches:
+                return details
+            return False
+
+        try:
+            return WebDriverWait(self.driver, 10, poll_frequency=0.25).until(
+                detail_matches_card
+            )
+        except TimeoutException:
+            logger.warning(
+                "Detail pane did not load for job title %r; saving card fields only.",
+                card_data.get("title", ""),
+            )
+            return {}
+
+    def scrape_current_job_details(
+        self,
+        card_data: Dict[str, Any],
+        detail_clicked: bool = True,
+    ) -> Dict[str, Any]:
         """
         Expands the job description in the currently active detail pane, extracts
         all available fields, and merges them with the card-level data.
@@ -329,6 +399,9 @@ class LinkedInJobScraper:
                 extracted by :func:`parser.parse_job_element` for the current
                 card.  Must contain at least ``"job_id"`` for the URL fallback
                 to work.
+            detail_clicked (bool): Whether the card click succeeded. When
+                ``False``, detail parsing is skipped to avoid merging fields
+                from a previously selected job. Defaults to ``True``.
 
         Returns:
             Dict[str, Any]: A merged dictionary containing all available fields
@@ -340,10 +413,15 @@ class LinkedInJobScraper:
             are handled by that function and result in empty strings for the
             affected fields.
         """
-        self._expand_description()
-        details = parser.parse_detail_pane(self.driver)
-
         merged = dict(card_data)
+        details: Dict[str, Any] = {}
+        if detail_clicked:
+            details = self._wait_for_matching_detail(card_data)
+            if details:
+                self._expand_description()
+                # Reparse after expansion to capture the full description.
+                details = parser.parse_detail_pane(self.driver)
+
         for key, value in details.items():
             if value:
                 merged[key] = value
@@ -494,7 +572,10 @@ class LinkedInJobScraper:
                     if clicked:
                         time.sleep(1.2)
 
-                    full_job = self.scrape_current_job_details(card_data)
+                    full_job = self.scrape_current_job_details(
+                        card_data,
+                        detail_clicked=clicked,
+                    )
 
                     title = full_job.get("title") or "Untitled Job"
                     company = full_job.get("company") or "Unknown Company"

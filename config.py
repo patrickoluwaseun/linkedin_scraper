@@ -76,6 +76,8 @@ SELECTORS: Dict[str, list] = {
         ".scaffold-layout__list-container",
     ],
     "job_card": [
+        "main [role='button'][componentkey^='job-card-component-ref-']",
+        "[role='button'][componentkey^='job-card-component-ref-']",
         "li.jobs-search-results__list-item",
         "li[data-occludable-job-id]",
         ".job-card-container",
@@ -112,6 +114,9 @@ SELECTORS: Dict[str, list] = {
         ".jobs-search__job-details",
         ".scaffold-layout__detail",
         ".job-view-layout",
+        "[data-testid*='job-detail']",
+        "[data-view-name*='job-detail']",
+        "[aria-label*='Job details']",
     ],
     "detail_title": [
         "h1.job-details-jobs-unified-top-card__job-title",
